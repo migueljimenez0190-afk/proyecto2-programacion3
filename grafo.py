@@ -46,10 +46,15 @@ class Grafo:
         destino_nuevo = destino not in self.nodos
         n_origen = self.obtener_o_crear_nodo(origen)
         self.obtener_o_crear_nodo(destino)
-
         try:
             n_origen.agregar_vecino(destino, peso)
         except ValueError:
+            if origen_nuevo:
+                del self.nodos[origen]
+            if destino_nuevo and destino in self.nodos:
+                del self.nodos[destino]
+            raise
+        except TypeError:
             if origen_nuevo:
                 del self.nodos[origen]
             if destino_nuevo and destino in self.nodos:
@@ -68,7 +73,6 @@ class Grafo:
         for nombre in self.nodos:
             distancias[nombre] = float("inf")
             anteriores[nombre] = None
-
         distancias[inicio] = 0.0
 
         while len(visitados) < len(self.nodos):
@@ -83,7 +87,6 @@ class Grafo:
 
             if nodo_actual is None:
                 break
-
             if nodo_actual == destino:
                 break
 
@@ -95,7 +98,6 @@ class Grafo:
                 if nueva_distancia < distancias[vecino]:
                     distancias[vecino] = nueva_distancia
                     anteriores[vecino] = nodo_actual
-
         if math.isinf(distancias[destino]):
             return float("inf"), []
 
@@ -108,27 +110,3 @@ class Grafo:
 
         camino.reverse()
         return distancias[destino], camino
-
-
-if __name__ == "__main__":
-    grafo_prueba = Grafo()
-    grafo_prueba.agregar_arista("A", "B", 4.0)
-    grafo_prueba.agregar_arista("A", "C", 2.0)
-    grafo_prueba.agregar_arista("B", "C", 1.0)
-    grafo_prueba.agregar_arista("C", "D", 2.0)
-    grafo_prueba.agregar_arista("B", "D", 5.0)
-
-    costo, ruta = grafo_prueba.dijkstra("A", "D")
-    assert (costo, ruta) == (4.0, ["A", "C", "D"])
-    assert grafo_prueba.dijkstra("D", "A") == (float("inf"), [])
-    assert grafo_prueba.dijkstra("A", "A") == (0.0, ["A"])
-
-    for invalido in (-3.0, float("nan"), float("inf")):
-        try:
-            grafo_prueba.agregar_arista("D", "E", invalido)
-        except ValueError:
-            assert "E" not in grafo_prueba.nodos
-        else:
-            raise AssertionError("Se aceptó un peso inválido")
-
-    print("Pruebas básicas de grafo.py: correctas")

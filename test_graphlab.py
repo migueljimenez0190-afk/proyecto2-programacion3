@@ -1,154 +1,238 @@
-# Título: Pruebas de GraphLab
-# Nombre del autor: Miguel Jimenez
-# Fecha: 2026-11-16
-# Descripción: Verifica carga única, persistencia, rutas y errores.
-"""Pruebas integradas con archivos temporales y Streamlit AppTest."""
+"""Comprueba la persistencia relacional y la integración de GraphLab."""
 
+import sqlite3
 from pathlib import Path
-from unittest.mock import patch
 
 import pytest
-from streamlit.testing.v1 import AppTest
 
-import io_handler
+from db_handler import (
+    cargar_grafo_desde_db,
+    guardar_conexion,
+    inicializar_base,
+    obtener_conexiones,
+    obtener_tabla_conexiones,
+)
 from grafo import Grafo
 
 
-APP = Path(__file__).with_name("app.py")
-
-
 @pytest.fixture
-def entorno(tmp_path):
-    """Copia la vista para que ninguna prueba modifique el CSV original."""
-    vista = tmp_path / "app.py"
-    vista.write_text(APP.read_text(encoding="utf-8"), encoding="utf-8")
-    csv = tmp_path / "nodos.csv"
-    csv.write_text("Origen,Destino,Peso\nA,B,4\nA,C,2\nC,D,2\n",
-                   encoding="utf-8")
-    return vista, csv
+def base(tmp_path: Path) -> Path:
+    """Crea una base de datos independiente para cada caso de prueba."""
+    ruta = tmp_path / "nodos.db"
+    inicializar_base(ruta)
+    for origen, destino, peso in (
+        ("A", "B", 4.0), ("A", "C", 2.0),
+        ("B", "C", 1.0), ("C", "D", 2.0),
+        ("B", "D", 5.0), ("D", "E", 3.0),
+    ):
+        guardar_conexion(ruta, origen, destino, peso)
+    return ruta
 
 
-def test_carga_unica_y_ruta(entorno):
-    vista, _ = entorno
-    with patch.object(io_handler, "cargar_grafo_desde_csv",
-                      wraps=io_handler.cargar_grafo_desde_csv) as cargar:
-        app = AppTest.from_file(str(vista)).run()
-        app.text_input(key="ruta_origen").set_value("A")
-        app.text_input(key="ruta_destino").set_value("D")
-        app.button(key="calcular").click().run()
-        assert app.metric[0].value == "4"
-        assert app.success[0].value == "A → C → D"
-        app.run()
-        assert cargar.call_count == 1
-        assert not app.exception
-
-
-def guardar(app, peso="3"):
-    """Completa el formulario y envía sus datos."""
-    app.text_input(key="registro_origen").set_value("D")
-    app.text_input(key="registro_destino").set_value("E")
-    app.text_input(key="registro_peso").set_value(peso)
-    app.button[1].click().run()
-
-
-def test_registro_ram_y_disco(entorno):
-    vista, csv = entorno
-    app = AppTest.from_file(str(vista)).run()
-    guardar(app)
-    assert app.session_state.grafo.dijkstra("A", "E")[0] == 7
-    assert "D,E,3.0" in csv.read_text()
-    assert len(app.dataframe[0].value) == 4
-    otra = AppTest.from_file(str(vista)).run()
-    assert otra.session_state.grafo.dijkstra("A", "E")[0] == 7
-    assert not app.exception
-
-
-@pytest.mark.parametrize("peso", ["-1", "nan", "inf", "abc", ""])
-def test_peso_invalido(entorno, peso):
-    vista, csv = entorno
-    original = csv.read_bytes()
-    app = AppTest.from_file(str(vista)).run()
-    guardar(app, peso)
-    assert app.error
-    assert csv.read_bytes() == original
-    assert "E" not in app.session_state.grafo.nodos
-    assert not app.exception
-
-
-def test_permiso_escritura(entorno):
-    vista, csv = entorno
-    app = AppTest.from_file(str(vista)).run()
-    original = csv.read_bytes()
-    with patch.object(io_handler, "guardar_conexion",
-                      side_effect=PermissionError("Acceso denegado")):
-        guardar(app)
-    assert app.error
-    assert "E" not in app.session_state.grafo.nodos
-    assert csv.read_bytes() == original
-    assert not app.exception
-
-
-@pytest.mark.parametrize("origen,destino,tipo", [
-    ("", "D", "error"), ("X", "D", "warning"),
-    ("D", "A", "warning"), ("A", "A", "metric"),
-])
-def test_consultas(entorno, origen, destino, tipo):
-    vista, _ = entorno
-    app = AppTest.from_file(str(vista)).run()
-    app.text_input(key="ruta_origen").set_value(origen)
-    app.text_input(key="ruta_destino").set_value(destino)
-    app.button(key="calcular").click().run()
-    assert len(getattr(app, tipo)) > 0
-    assert not app.exception
-
-
-def test_csv_inexistente_y_filas_corruptas(entorno):
-    vista, csv = entorno
-    csv.unlink()
-    app = AppTest.from_file(str(vista)).run()
-    assert app.warning
-    guardar(app)
-    assert csv.exists()
-    csv.write_text("Origen,Destino,Peso\nA,B,2\nC\nD,E,-1\n",
-                   encoding="utf-8")
-    app = AppTest.from_file(str(vista)).run()
-    assert len(app.warning) == 2
-    assert len(app.dataframe[0].value) == 1
-    assert not app.exception
-
-
-def test_backend():
+def test_dijkstra_original() -> None:
+    """Confirma el funcionamiento del motor de rutas conservado."""
     grafo = Grafo()
-    grafo.agregar_arista("A", "B", 0)
-    assert grafo.dijkstra("A", "B") == (0, ["A", "B"])
+    grafo.agregar_arista("A", "B", 4.0)
+    grafo.agregar_arista("A", "C", 2.0)
+    grafo.agregar_arista("C", "D", 2.0)
+    assert grafo.dijkstra("A", "D") == (4.0, ["A", "C", "D"])
+    assert grafo.dijkstra("D", "A") == (float("inf"), [])
+    assert grafo.dijkstra("A", "A") == (0.0, ["A"])
+
+
+def test_tablas_normalizadas_y_join(base: Path) -> None:
+    """Comprueba el esquema y la obtención de nombres mediante JOIN."""
+    with sqlite3.connect(base) as conexion:
+        conexion.execute("PRAGMA foreign_keys = ON")
+        tablas = {
+            fila[0] for fila in conexion.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )
+        }
+        assert {"nodos", "conexiones"}.issubset(tablas)
+        claves = conexion.execute("PRAGMA foreign_key_list(conexiones)")
+        assert len(claves.fetchall()) == 2
+        assert conexion.execute("PRAGMA foreign_key_check").fetchall() == []
+        cantidad_nodos = conexion.execute(
+            "SELECT COUNT(*) FROM nodos"
+        ).fetchone()[0]
+        assert cantidad_nodos == 5
+        assert conexion.execute(
+            "SELECT COUNT(*) FROM conexiones"
+        ).fetchone()[0] == 6
+    assert obtener_conexiones(base)[0] == ("A", "B", 4.0)
+    tabla = obtener_tabla_conexiones(base)
+    assert list(tabla.columns) == ["Origen", "Destino", "Peso"]
+    assert len(tabla) == 6
+
+
+def test_ruta_desde_sqlite(base: Path) -> None:
+    """Comprueba el cálculo desde conexiones recuperadas de la BD."""
+    grafo = cargar_grafo_desde_db(base)
+    assert grafo.dijkstra("A", "E") == (
+        7.0, ["A", "C", "D", "E"]
+    )
+    assert grafo.dijkstra("E", "A") == (float("inf"), [])
+
+
+def test_actualizacion_sin_duplicados(base: Path) -> None:
+    """Actualiza una arista sin duplicar nodos ni conexiones."""
+    guardar_conexion(base, " A ", " B ", 1.5)
+    registros = obtener_conexiones(base)
+    assert len(registros) == 6
+    assert ("A", "B", 1.5) in registros
+    assert cargar_grafo_desde_db(base).dijkstra("A", "B") == (
+        1.5, ["A", "B"]
+    )
+
+
+@pytest.mark.parametrize("peso", [-1, 0, float("nan"), float("inf")])
+def test_pesos_invalidos_no_cambian_db(base: Path, peso: float) -> None:
+    """Rechaza pesos incompatibles con CHECK(peso > 0)."""
+    anterior = obtener_conexiones(base)
     with pytest.raises(ValueError):
-        grafo.agregar_arista("B", "C", -1)
-    assert "C" not in grafo.nodos
+        guardar_conexion(base, "E", "F", peso)
+    assert obtener_conexiones(base) == anterior
+    assert "F" not in cargar_grafo_desde_db(base).nodos
 
 
-def test_fallo_lectura_no_reintenta(entorno):
-    vista, _ = entorno
-    with patch.object(io_handler, "cargar_grafo_desde_csv",
-                      side_effect=PermissionError("Acceso denegado")) as leer:
-        app = AppTest.from_file(str(vista)).run()
-        app.run()
-        guardar(app)
-        assert leer.call_count == 1
-        assert app.warning and app.error
-        assert not app.session_state.grafo.nodos
-        assert not app.exception
+@pytest.mark.parametrize("origen,destino", [
+    ("", "F"), ("E", " "), ("   ", "E")
+])
+def test_nombres_invalidos(base: Path, origen: str, destino: str) -> None:
+    """Evita crear registros con ubicaciones sin nombre."""
+    with pytest.raises(ValueError):
+        guardar_conexion(base, origen, destino, 3.0)
+    assert len(obtener_conexiones(base)) == 6
 
 
-def test_duplicado_y_guardado_sin_recarga(entorno):
-    vista, csv = entorno
-    with patch.object(io_handler, "cargar_grafo_desde_csv",
-                      wraps=io_handler.cargar_grafo_desde_csv) as leer:
-        app = AppTest.from_file(str(vista)).run()
-        guardar(app, "0")
-        guardar(app, "5")
-        assert leer.call_count == 1
-        assert app.session_state.grafo.dijkstra("D", "E")[0] == 5
-        assert len(app.dataframe[0].value) == 4
-        assert "D,E,0.0" in csv.read_text()
-        assert "D,E,5.0" in csv.read_text()
-        assert not app.exception
+def test_restricciones_sql(base: Path) -> None:
+    """Comprueba integridad aunque alguien evite el formulario."""
+    with sqlite3.connect(base) as conexion:
+        conexion.execute("PRAGMA foreign_keys = ON")
+        with pytest.raises(sqlite3.IntegrityError):
+            conexion.execute(
+                "INSERT INTO conexiones VALUES (?, ?, ?)", (9999, 1, 2)
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            conexion.execute(
+                "INSERT INTO conexiones VALUES (?, ?, ?)", (1, 2, 0)
+            )
+        with pytest.raises(sqlite3.IntegrityError):
+            conexion.execute(
+                "INSERT INTO nodos(nombre) VALUES (?)", ("A",)
+            )
+
+
+def test_bd_invalida(tmp_path: Path) -> None:
+    """Informa de archivos que no contienen una base SQLite válida."""
+    ruta = tmp_path / "invalido.db"
+    ruta.write_text("No es SQLite", encoding="utf-8")
+    with pytest.raises(sqlite3.DatabaseError):
+        inicializar_base(ruta)
+
+
+def test_reapertura_persistencia(base: Path) -> None:
+    """Confirma que un nuevo acceso recupera las conexiones guardadas."""
+    guardar_conexion(base, "E", "F", 2.0)
+    otra_instancia = cargar_grafo_desde_db(base)
+    assert otra_instancia.dijkstra("A", "F") == (
+        9.0, ["A", "C", "D", "E", "F"]
+    )
+
+
+def test_tabla_vacia(tmp_path: Path) -> None:
+    """La BD recién creada devuelve un grafo sin conexiones."""
+    ruta = tmp_path / "vacia.db"
+    inicializar_base(ruta)
+    assert obtener_conexiones(ruta) == []
+    assert cargar_grafo_desde_db(ruta).nodos == {}
+    assert obtener_tabla_conexiones(ruta).empty
+
+
+def test_ui_integracion(tmp_path: Path) -> None:
+    """Ejecuta la interfaz sobre una BD temporal usando AppTest."""
+    pytest.importorskip("streamlit")
+    from streamlit.testing.v1 import AppTest
+
+    ruta = tmp_path / "nodos.db"
+    inicializar_base(ruta)
+    guardar_conexion(ruta, "A", "B", 4.0)
+    guardar_conexion(ruta, "B", "C", 2.0)
+    origen = Path(__file__).with_name("app.py")
+    vista = tmp_path / "app.py"
+    vista.write_text(origen.read_text(encoding="utf-8"), encoding="utf-8")
+    prueba = AppTest.from_file(str(vista)).run()
+    assert not prueba.exception
+    assert len(prueba.dataframe[0].value) == 2
+    prueba.text_input(key="registro_origen").set_value("C")
+    prueba.text_input(key="registro_destino").set_value("D")
+    prueba.number_input(key="registro_peso").set_value(3.0)
+    prueba.button(key="FormSubmitter:registro-Guardar conexión").click().run()
+    assert not prueba.exception
+    assert ("C", "D", 3.0) in obtener_conexiones(ruta)
+    assert prueba.session_state.grafo.dijkstra("A", "D") == (
+        9.0, ["A", "B", "C", "D"]
+    )
+
+
+@pytest.mark.parametrize("modo", [
+    "Estela degradada", "Pulso luminoso", "Recorrido por tramos"
+])
+def test_modos_animacion(base: Path, modo: str) -> None:
+    """Comprueba que cada modo colorea el camino de menor costo."""
+    pytest.importorskip("streamlit")
+    from app import _crear_diagrama
+
+    grafo = cargar_grafo_desde_db(base)
+    tabla = obtener_tabla_conexiones(base)
+    ruta = grafo.dijkstra("A", "E")[1]
+    parcial = _crear_diagrama(grafo, tabla, ruta, 2, modo)
+    completo = _crear_diagrama(grafo, tabla, ruta, modo=modo)
+    assert "penwidth=4.6" in parcial.source
+    assert '#22d3ee' in completo.source
+    assert '#facc15' in completo.source
+
+
+def test_animacion_red_grande(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Comprueba que la animación limita fotogramas en rutas largas."""
+    pytest.importorskip("streamlit")
+    from app import _animar_ruta
+
+    class Captura:
+        """Registra los diagramas emitidos durante una animación."""
+
+        def __init__(self) -> None:
+            """Inicializa el contador de diagramas."""
+            self.cantidad = 0
+
+        def graphviz_chart(self, diagrama: object, **kwargs: object) -> None:
+            """Cuenta un fotograma del gráfico."""
+            self.cantidad += 1
+
+    class Estado:
+        """Representa el mensaje de progreso del gráfico."""
+
+        def markdown(self, contenido: str, **kwargs: object) -> None:
+            """Acepta actualizaciones del indicador de progreso."""
+
+        def empty(self) -> None:
+            """Acepta la limpieza del indicador de progreso."""
+
+    grafo = Grafo()
+    for indice in range(99):
+        grafo.agregar_arista(str(indice), str(indice + 1), 1.0)
+    ruta = grafo.dijkstra("0", "99")[1]
+    datos = [
+        (str(indice), str(indice + 1), 1.0)
+        for indice in range(99)
+    ]
+    import pandas as pd
+
+    tabla = pd.DataFrame(datos, columns=["Origen", "Destino", "Peso"])
+    monkeypatch.setattr("app.time.sleep", lambda segundos: None)
+    captura = Captura()
+    _animar_ruta(
+        grafo, tabla, ruta, "Estela degradada", 0.1, captura, Estado()
+    )
+    assert captura.cantidad == 18
